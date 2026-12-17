@@ -1166,6 +1166,73 @@ async function createSession() {
 // PEŁNY STATUS SAMOCHODU
 // ============================================================================
 
+// ============================================================================
+// LIGHTWEIGHT POSITION (cached session)
+// ============================================================================
+// A full status performs a fresh login and walks every Kamereon account
+// (~12 upstream calls). Polling it exhausts the API quota (HTTP 429), so
+// /api/position reuses the session and costs a single call.
+
+const SESSION_MAX_AGE_MS = 12 * 60 * 1000; // the JWT lives for 15 minutes
+
+let cachedAccount = null;
+let cachedSession = null;
+let sessionPromise = null;
+
+async function refreshSession() {
+    validateEnvironment();
+
+    const loginToken = await loginToGigya();
+    const jwtToken = await getJwt(loginToken);
+
+    if (!cachedAccount) {
+        const personId = await getPersonId(loginToken);
+        cachedAccount = await findVehicleAccount(personId, jwtToken);
+    }
+
+    cachedSession = { ...cachedAccount, jwtToken, createdAt: Date.now() };
+    return cachedSession;
+}
+
+async function getCachedSession() {
+    if (cachedSession && Date.now() - cachedSession.createdAt < SESSION_MAX_AGE_MS) {
+        return cachedSession;
+    }
+
+    if (!sessionPromise) {
+        sessionPromise = refreshSession().finally(() => {
+            sessionPromise = null;
+        });
+    }
+
+    return sessionPromise;
+}
+
+async function getPosition(withCockpit) {
+    const session = await getCachedSession();
+    const locationResult = await getLocation(session.accountId, session.jwtToken);
+
+    if (!locationResult.success) {
+        if ([401, 403, 404].includes(locationResult.status)) {
+            cachedSession = null;
+            cachedAccount = null;
+        }
+
+        const error = new Error(
+            `Location HTTP ${locationResult.status}: ${getErrorMessage(locationResult.data)}`
+        );
+        error.status = locationResult.status;
+        throw error;
+    }
+
+    return {
+        location: normalizeLocation(locationResult),
+        cockpit: withCockpit
+            ? normalizeCockpit(await getCockpit(session.accountId, session.jwtToken))
+            : null
+    };
+}
+
 async function getVehicleStatus() {
     const session =
         await createSession();
@@ -1673,6 +1740,16 @@ app.get('/vehicle/services', async (req, res) => {
 // ============================================================================
 // STATUS JSON
 // ============================================================================
+
+// ?cockpit=1 adds mileage (2 extra upstream calls).
+app.get('/api/position', async (req, res) => {
+    try {
+        res.json({ success: true, ...(await getPosition(req.query.cockpit === '1')) });
+    } catch (error) {
+        const quota = error.status === 429 || /HTTP 429|quota/i.test(error.message);
+        res.status(quota ? 429 : 500).json({ success: false, error: error.message });
+    }
+});
 
 app.get('/api/status', async (req, res) => {
     try {
